@@ -834,7 +834,7 @@ pub struct Player {
     pub hidden_players: Mutex<std::collections::HashSet<uuid::Uuid>>,
     pub advancements: Arc<Mutex<PlayerAdvancement>>,
     pending_kills: tokio::sync::RwLock<PendingKills>,
-    disconnecting_simulated: AtomicBool,
+    pub(crate) disconnecting_simulated: AtomicBool,
     pub enchantment_seed: AtomicI32,
     /// Ticks spent gliding, vanilla `fallFlyTicks`
     pub fall_fly_ticks: AtomicI32,
@@ -1702,6 +1702,17 @@ impl Player {
             .increment_custom(statistics::CustomStatistic::LeaveGame, 1);
         let world = self.world();
         world.remove_player(self, true).await;
+        // A world change takes the player out of the old world's list before the new
+        // world's list has it, and `set_world` runs after that push. A player leaving
+        // during that window can still be listed in a world it is no longer in; take
+        // it out of every world so it cannot stay listed after leaving.
+        if let Some(server) = world.server.upgrade() {
+            for other in server.worlds.load().iter() {
+                if !Arc::ptr_eq(other, &world) {
+                    other.remove_player(self, false).await;
+                }
+            }
+        }
 
         let entity = &self.living_entity.entity;
         if entity
@@ -4616,6 +4627,15 @@ impl Player {
         self.living_entity.entity.world.load_full()
     }
 
+    /// True once [`Player::disconnect_simulated`] started taking this player out.
+    ///
+    /// The flag is the shared lifecycle signal: world publishes that happen after the
+    /// disconnect began (late teleport confirmations, plugin republishes) must not put the
+    /// player back into a world it is leaving.
+    pub fn is_disconnecting_simulated(&self) -> bool {
+        self.disconnecting_simulated.load(Ordering::Acquire)
+    }
+
     pub fn position(&self) -> Vector3<f64> {
         self.living_entity.entity.pos.load()
     }
@@ -5889,11 +5909,16 @@ impl Player {
                 if confirms_teleport {
                     self.is_changing_dimension.store(true, Ordering::Relaxed);
                 }
-                new_world.players.rcu(|current_list| {
-                    let mut new_list = (**current_list).clone();
-                    new_list.push(player.clone());
-                    new_list
-                });
+                // A disconnect that started while the transfer ran must not be re-published
+                // into the destination: the sweep in `Player::remove` already took the
+                // player out of every world.
+                if !player.is_disconnecting_simulated() {
+                    new_world.players.rcu(|current_list| {
+                        let mut new_list = (**current_list).clone();
+                        new_list.push(player.clone());
+                        new_list
+                    });
+                }
                 self.unload_watched_chunks(&current_world).await;
 
                 self.change_world_chunks(&current_world.level, &new_world);
